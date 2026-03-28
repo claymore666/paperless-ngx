@@ -388,7 +388,7 @@ class Command(CryptMixin, PaperlessCommand):
             "custom_field_instances": CustomFieldInstance.global_objects.all(),
             "app_configs": ApplicationConfiguration.objects.all(),
             "notes": Note.global_objects.all(),
-            "documents": Document.global_objects.order_by("id").all(),
+            "documents": Document.global_global_objects.order_by("id").all(),
             "social_accounts": SocialAccount.objects.all(),
             "social_apps": SocialApp.objects.all(),
             "social_tokens": SocialToken.objects.all(),
