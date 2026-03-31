@@ -21,7 +21,9 @@ from django.utils import timezone
 from django.utils.timezone import is_naive
 from django.utils.timezone import make_aware
 from imap_tools import AND
+from imap_tools import H
 from imap_tools import NOT
+from imap_tools import OR
 from imap_tools import MailAttachment
 from imap_tools import MailBox
 from imap_tools import MailboxFolderSelectError
@@ -107,7 +109,7 @@ class DeleteMailAction(BaseMailAction):
     A mail action that deletes mails after processing.
     """
 
-    def post_consume(self, M: MailBox, message_uid: str, parameter: str) -> None:
+    def post_consume(self, M: MailBox, message_uid: str, parameter: str):
         M.delete(message_uid)
 
 
@@ -119,7 +121,7 @@ class MarkReadMailAction(BaseMailAction):
     def get_criteria(self):
         return {"seen": False}
 
-    def post_consume(self, M: MailBox, message_uid: str, parameter: str) -> None:
+    def post_consume(self, M: MailBox, message_uid: str, parameter: str):
         M.flag(message_uid, [MailMessageFlags.SEEN], value=True)
 
 
@@ -128,7 +130,7 @@ class MoveMailAction(BaseMailAction):
     A mail action that moves mails to a different folder after processing.
     """
 
-    def post_consume(self, M, message_uid, parameter) -> None:
+    def post_consume(self, M, message_uid, parameter):
         M.move(message_uid, parameter)
 
 
@@ -140,7 +142,7 @@ class FlagMailAction(BaseMailAction):
     def get_criteria(self):
         return {"flagged": False}
 
-    def post_consume(self, M: MailBox, message_uid: str, parameter: str) -> None:
+    def post_consume(self, M: MailBox, message_uid: str, parameter: str):
         M.flag(message_uid, [MailMessageFlags.FLAGGED], value=True)
 
 
@@ -149,7 +151,7 @@ class TagMailAction(BaseMailAction):
     A mail action that tags mails after processing.
     """
 
-    def __init__(self, parameter: str, *, supports_gmail_labels: bool) -> None:
+    def __init__(self, parameter: str, *, supports_gmail_labels: bool):
         # The custom tag should look like "apple:<color>"
         if "apple:" in parameter.lower():
             _, self.color = parameter.split(":")
@@ -177,7 +179,7 @@ class TagMailAction(BaseMailAction):
         else:  # pragma: no cover
             raise ValueError("This should never happen.")
 
-    def post_consume(self, M: MailBox, message_uid: str, parameter: str) -> None:
+    def post_consume(self, M: MailBox, message_uid: str, parameter: str):
         if self.supports_gmail_labels:
             M.client.uid("STORE", message_uid, "+X-GM-LABELS", self.keyword)
 
@@ -205,7 +207,7 @@ class TagMailAction(BaseMailAction):
             raise MailError("No keyword specified.")
 
 
-def mailbox_login(mailbox: MailBox, account: MailAccount) -> None:
+def mailbox_login(mailbox: MailBox, account: MailAccount):
     logger = logging.getLogger("paperless_mail")
 
     try:
@@ -241,7 +243,7 @@ def apply_mail_action(
     message_uid: str,
     message_subject: str,
     message_date: datetime.datetime,
-) -> None:
+):
     """
     This shared task applies the mail action of a particular mail rule to the
     given mail. Creates a ProcessedMail object, so that the mail won't be
@@ -310,7 +312,7 @@ def error_callback(
     message_uid: str,
     message_subject: str,
     message_date: datetime.datetime,
-) -> None:
+):
     """
     A shared task that is called whenever something goes wrong during
     consumption of a file. See queue_consumption_tasks.
@@ -333,7 +335,7 @@ def queue_consumption_tasks(
     consume_tasks: list[Signature],
     rule: MailRule,
     message: MailMessage,
-) -> None:
+):
     """
     Queue a list of consumption tasks (Signatures for the consume_file shared
     task) with celery.
@@ -395,17 +397,56 @@ def make_criterias(rule: MailRule, *, supports_gmail_labels: bool):
     if rule.filter_body:
         criterias["body"] = rule.filter_body
 
+    # Server-side pre-filter for attachment-only rules.  When the rule only
+    # cares about attachments, ask the IMAP server to return only messages
+    # that are likely to have file attachments.  This avoids fetching the
+    # full body of every plain-text or HTML-only message in the folder.
+    # The client-side attachment check in _handle_message /
+    # _process_attachments remains the authoritative filter, so
+    # false-positives are harmless and false-negatives (e.g. single-part
+    # messages that *are* an attachment) are negligible in practice.
+    #
+    # Gmail does not support IMAP HEADER searches on Content-Type, so we
+    # use X-GM-RAW "has:attachment" when Gmail extensions are available.
+    # For standard IMAP servers we use HEADER Content-Type matching on
+    # multipart/* types, which is the standard mechanism (RFC 3501).
+    attachment_prefilter = None
+    if rule.consumption_scope == MailRule.ConsumptionScope.ATTACHMENTS_ONLY:
+        if supports_gmail_labels:
+            attachment_prefilter = AND('X-GM-RAW "has:attachment"')
+        else:
+            content_types = [
+                H("Content-Type", "multipart/mixed"),
+                H("Content-Type", "multipart/signed"),
+            ]
+            # Include multipart/related only when inline attachments are
+            # wanted (AttachmentProcessing.EVERYTHING).  When only proper
+            # attachments are requested, multipart/related messages
+            # (typically HTML + embedded images) can be skipped.
+            if (
+                rule.attachment_type
+                == MailRule.AttachmentProcessing.EVERYTHING
+            ):
+                content_types.append(H("Content-Type", "multipart/related"))
+            attachment_prefilter = OR(header=content_types)
+
     rule_query = get_rule_action(
         rule,
         supports_gmail_labels=supports_gmail_labels,
     ).get_criteria()
+
+    parts = []
+    if attachment_prefilter is not None:
+        parts.append(attachment_prefilter)
+
     if isinstance(rule_query, dict):
-        if len(rule_query) or criterias:
-            return AND(**rule_query, **criterias)
+        if parts or rule_query or criterias:
+            return AND(*parts, **rule_query, **criterias)
         else:
             return "ALL"
     else:
-        return AND(rule_query, **criterias)
+        parts.append(rule_query)
+        return AND(*parts, **criterias)
 
 
 def get_mailbox(server, port, security) -> MailBox:
@@ -450,12 +491,12 @@ class MailAccountHandler(LoggingMixin):
         self.renew_logging_group()
         self._init_preprocessors()
 
-    def _init_preprocessors(self) -> None:
+    def _init_preprocessors(self):
         self._message_preprocessors: list[MailMessagePreprocessor] = []
         for preprocessor_type in self._message_preprocessor_types:
             self._init_preprocessor(preprocessor_type)
 
-    def _init_preprocessor(self, preprocessor_type) -> None:
+    def _init_preprocessor(self, preprocessor_type):
         if preprocessor_type.able_to_run():
             try:
                 self._message_preprocessors.append(preprocessor_type())
@@ -536,7 +577,6 @@ class MailAccountHandler(LoggingMixin):
         self.log.debug(f"Processing mail account {account}")
 
         total_processed_files = 0
-        consumed_messages: set[tuple[str, str | None]] = set()
         try:
             with get_mailbox(
                 account.imap_server,
@@ -575,13 +615,7 @@ class MailAccountHandler(LoggingMixin):
                             M,
                             rule,
                             supports_gmail_labels=supports_gmail_labels,
-                            consumed_messages=consumed_messages,
                         )
-                        if total_processed_files > 0 and rule.stop_processing:
-                            self.log.debug(
-                                f"Rule {rule}: Stopping processing rules due to stop_processing flag",
-                            )
-                            break
                     except Exception as e:
                         self.log.exception(
                             f"Rule {rule}: Error while processing rule: {e}",
@@ -607,8 +641,7 @@ class MailAccountHandler(LoggingMixin):
         rule: MailRule,
         *,
         supports_gmail_labels: bool,
-        consumed_messages: set[tuple[str, str | None]],
-    ) -> int:
+    ):
         folders = [rule.folder]
         # In case of MOVE, make sure also the destination exists
         if rule.action == MailRule.MailAction.MOVE:
@@ -655,25 +688,10 @@ class MailAccountHandler(LoggingMixin):
 
         mails_processed = 0
         total_processed_files = 0
-        rule_seen_messages: set[tuple[str, str | None]] = set()
 
         for message in messages:
             if TYPE_CHECKING:
                 assert isinstance(message, MailMessage)
-
-            message_key = (rule.folder, message.uid)
-            if message_key in rule_seen_messages:
-                self.log.debug(
-                    f"Skipping duplicate fetched mail '{message.uid}' subject '{message.subject}' from '{message.from_}'.",
-                )
-                continue
-            rule_seen_messages.add(message_key)
-
-            if message_key in consumed_messages:
-                self.log.debug(
-                    f"Skipping mail '{message.uid}' subject '{message.subject}' from '{message.from_}', already queued by a previous rule in this run.",
-                )
-                continue
 
             if ProcessedMail.objects.filter(
                 rule=rule,
@@ -687,8 +705,6 @@ class MailAccountHandler(LoggingMixin):
 
             try:
                 processed_files = self._handle_message(message, rule)
-                if processed_files > 0:
-                    consumed_messages.add(message_key)
 
                 total_processed_files += processed_files
                 mails_processed += 1

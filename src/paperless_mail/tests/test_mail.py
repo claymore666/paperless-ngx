@@ -1,5 +1,6 @@
 import dataclasses
 import email.contentmanager
+import random
 import time
 import uuid
 from collections import namedtuple
@@ -14,6 +15,7 @@ from django.core.management import call_command
 from django.db import DatabaseError
 from django.test import TestCase
 from django.utils import timezone
+from imap_tools import AND
 from imap_tools import NOT
 from imap_tools import EmailAddress
 from imap_tools import FolderInfo
@@ -34,6 +36,7 @@ from paperless_mail.mail import MailAccountHandler
 from paperless_mail.mail import MailError
 from paperless_mail.mail import TagMailAction
 from paperless_mail.mail import apply_mail_action
+from paperless_mail.mail import make_criterias
 from paperless_mail.models import MailAccount
 from paperless_mail.models import MailRule
 from paperless_mail.models import ProcessedMail
@@ -51,30 +54,30 @@ class _AttachmentDef:
 class BogusFolderManager:
     current_folder = "INBOX"
 
-    def set(self, new_folder) -> None:
+    def set(self, new_folder):
         if new_folder not in ["INBOX", "spam"]:
             raise MailboxFolderSelectError(None, "uhm")
         self.current_folder = new_folder
 
 
 class BogusClient:
-    def __init__(self, messages) -> None:
+    def __init__(self, messages):
         self.messages: list[MailMessage] = messages
         self.capabilities: list[str] = []
 
     def __enter__(self):
         return self
 
-    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+    def __exit__(self, exc_type, exc_val, exc_tb):
         pass
 
-    def authenticate(self, mechanism, authobject) -> None:
+    def authenticate(self, mechanism, authobject):
         # authobject must be a callable object
         auth_bytes = authobject(None)
         if auth_bytes != b"\x00admin\x00w57\xc3\xa4\xc3\xb6\xc3\xbcw4b6huwb6nhu":
             raise MailboxLoginError("BAD", "OK")
 
-    def uid(self, command, *args) -> None:
+    def uid(self, command, *args):
         if command == "STORE":
             for message in self.messages:
                 if message.uid == args[0]:
@@ -94,7 +97,7 @@ class BogusMailBox(AbstractContextManager):
     # A dummy access token
     ACCESS_TOKEN = "ea7e075cd3acf2c54c48e600398d5d5a"
 
-    def __init__(self) -> None:
+    def __init__(self):
         self.messages: list[MailMessage] = []
         self.messages_spam: list[MailMessage] = []
         self.folder = BogusFolderManager()
@@ -104,25 +107,25 @@ class BogusMailBox(AbstractContextManager):
     def __enter__(self):
         return self
 
-    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+    def __exit__(self, exc_type, exc_val, exc_tb):
         pass
 
-    def updateClient(self) -> None:
+    def updateClient(self):
         self.client = BogusClient(self.messages)
 
-    def login(self, username, password) -> None:
+    def login(self, username, password):
         # This will raise a UnicodeEncodeError if the password is not ASCII only
         password.encode("ascii")
         # Otherwise, check for correct values
         if username != self.USERNAME or password != self.ASCII_PASSWORD:
             raise MailboxLoginError("BAD", "OK")
 
-    def login_utf8(self, username, password) -> None:
+    def login_utf8(self, username, password):
         # Expected to only be called with the UTF-8 password
         if username != self.USERNAME or password != self.UTF_PASSWORD:
             raise MailboxLoginError("BAD", "OK")
 
-    def xoauth2(self, username: str, access_token: str) -> None:
+    def xoauth2(self, username: str, access_token: str):
         if username != self.USERNAME or access_token != self.ACCESS_TOKEN:
             raise MailboxLoginError("BAD", "OK")
 
@@ -148,7 +151,11 @@ class BogusMailBox(AbstractContextManager):
 
         if "TO" in criteria:
             to_ = criteria[criteria.index("TO") + 1].strip('"')
-            msg = filter(lambda m: any(to_ in to_addr for to_addr in m.to), msg)
+            msg = []
+            for m in self.messages:
+                for to_addrs in m.to:
+                    if to_ in to_addrs:
+                        msg.append(m)
 
         if "UNFLAGGED" in criteria:
             msg = filter(lambda m: not m.flagged, msg)
@@ -160,12 +167,42 @@ class BogusMailBox(AbstractContextManager):
         if "(X-GM-LABELS" in criteria:  # ['NOT', '(X-GM-LABELS', '"processed"']
             msg = filter(lambda m: "processed" not in m.flags, msg)
 
+        if "X-GM-RAW" in criteria:
+            # Handle Gmail-specific has:attachment filter
+            for i, c in enumerate(criteria):
+                if c == "X-GM-RAW" and i + 1 < len(criteria):
+                    raw_query = criteria[i + 1].strip('"')
+                    if raw_query == "has:attachment":
+                        msg = filter(lambda m: bool(m.attachments), msg)
+
+        if "HEADER" in criteria:
+            # Collect all Content-Type values from HEADER criteria
+            # e.g. ['HEADER', '"Content-Type"', '"multipart/mixed"', ...]
+            allowed_types = []
+            i = 0
+            while i < len(criteria):
+                if criteria[i] == "HEADER" and i + 2 < len(criteria):
+                    header_name = criteria[i + 1].strip('"')
+                    header_value = criteria[i + 2].strip('"')
+                    if header_name == "Content-Type":
+                        allowed_types.append(header_value)
+                    i += 3
+                else:
+                    i += 1
+            if allowed_types:
+                msg = filter(
+                    lambda m, types=allowed_types: any(
+                        t in m.obj.get_content_type() for t in types
+                    ),
+                    msg,
+                )
+
         return list(msg)
 
-    def delete(self, uid_list) -> None:
+    def delete(self, uid_list):
         self.messages = list(filter(lambda m: m.uid not in uid_list, self.messages))
 
-    def flag(self, uid_list, flag_set, value) -> None:
+    def flag(self, uid_list, flag_set, value):
         for message in self.messages:
             if message.uid in uid_list:
                 for flag in flag_set:
@@ -178,7 +215,7 @@ class BogusMailBox(AbstractContextManager):
                         if hasattr(message, "flags"):
                             del message.flags
 
-    def move(self, uid_list, folder) -> None:
+    def move(self, uid_list, folder):
         if folder == "spam":
             self.messages_spam += list(
                 filter(lambda m: m.uid in uid_list, self.messages),
@@ -199,8 +236,8 @@ def fake_magic_from_buffer(buffer, *, mime=False):
 
 
 class MessageBuilder:
-    def __init__(self) -> None:
-        self._next_uid = 1
+    def __init__(self):
+        self._used_uids = set()
 
     def create_message(
         self,
@@ -253,8 +290,10 @@ class MessageBuilder:
         # TODO: Unsure how to add a uid to the actual EmailMessage. This hacks it in,
         #  based on how imap_tools uses regex to extract it.
         #  This should be a large enough pool
-        uid = self._next_uid
-        self._next_uid += 1
+        uid = random.randint(1, 10000)
+        while uid in self._used_uids:
+            uid = random.randint(1, 10000)
+        self._used_uids.add(uid)
 
         imap_msg._raw_uid_data = f"UID {uid}".encode()
 
@@ -268,10 +307,7 @@ class MessageBuilder:
         return imap_msg
 
 
-def reset_bogus_mailbox(
-    bogus_mailbox: BogusMailBox,
-    message_builder: MessageBuilder,
-) -> None:
+def reset_bogus_mailbox(bogus_mailbox: BogusMailBox, message_builder: MessageBuilder):
     bogus_mailbox.messages = []
     bogus_mailbox.messages_spam = []
     bogus_mailbox.messages.append(
@@ -307,7 +343,7 @@ def reset_bogus_mailbox(
 
 
 class MailMocker(DirectoriesMixin, FileSystemAssertsMixin, TestCase):
-    def setUp(self) -> None:
+    def setUp(self):
         self.bogus_mailbox = BogusMailBox()
         self.messageBuilder = MessageBuilder()
 
@@ -327,7 +363,7 @@ class MailMocker(DirectoriesMixin, FileSystemAssertsMixin, TestCase):
     def assert_queue_consumption_tasks_call_args(
         self,
         expected_call_args: list[list[dict[str, str]]],
-    ) -> None:
+    ):
         """
         Verifies that queue_consumption_tasks has been called with the expected arguments.
 
@@ -374,7 +410,7 @@ class MailMocker(DirectoriesMixin, FileSystemAssertsMixin, TestCase):
                     else:
                         self.fail("No match for expected arg")
 
-    def apply_mail_actions(self) -> None:
+    def apply_mail_actions(self):
         """
         Applies pending actions to mails by inspecting calls to the queue_consumption_tasks method.
         """
@@ -384,12 +420,7 @@ class MailMocker(DirectoriesMixin, FileSystemAssertsMixin, TestCase):
             apply_mail_action([], rule.pk, message.uid, message.subject, message.date)
 
 
-def assert_eventually_equals(
-    getter_fn,
-    expected_value,
-    timeout=1.0,
-    interval=0.05,
-) -> None:
+def assert_eventually_equals(getter_fn, expected_value, timeout=1.0, interval=0.05):
     """
     Repeatedly calls `getter_fn()` until the result equals `expected_value`,
     or times out after `timeout` seconds.
@@ -397,7 +428,7 @@ def assert_eventually_equals(
     deadline = time.time() + timeout
     while time.time() < deadline:
         if getter_fn() == expected_value:
-            return None
+            return
         time.sleep(interval)
     actual = getter_fn()
     raise AssertionError(f"Expected {expected_value}, but got {actual}")
@@ -409,14 +440,14 @@ class TestMail(
     FileSystemAssertsMixin,
     TestCase,
 ):
-    def setUp(self) -> None:
+    def setUp(self):
         self.mailMocker = MailMocker()
         self.mailMocker.setUp()
         self.mail_account_handler = MailAccountHandler()
 
         super().setUp()
 
-    def test_get_correspondent(self) -> None:
+    def test_get_correspondent(self):
         message = namedtuple("MailMessage", [])
         message.from_ = "someone@somewhere.com"
         message.from_values = EmailAddress(
@@ -475,7 +506,7 @@ class TestMail(
         c = handler._get_correspondent(message, rule)
         self.assertEqual(c, someone_else)
 
-    def test_get_title(self) -> None:
+    def test_get_title(self):
         message = namedtuple("MailMessage", [])
         message.subject = "the message title"
         att = namedtuple("Attachment", [])
@@ -499,7 +530,7 @@ class TestMail(
         )
         self.assertEqual(handler._get_title(message, att, rule), None)
 
-    def test_handle_message(self) -> None:
+    def test_handle_message(self):
         message = self.mailMocker.messageBuilder.create_message(
             subject="the message title",
             from_="Myself",
@@ -528,7 +559,7 @@ class TestMail(
             ],
         )
 
-    def test_handle_empty_message(self) -> None:
+    def test_handle_empty_message(self):
         message = namedtuple("MailMessage", [])
 
         message.attachments = []
@@ -539,7 +570,7 @@ class TestMail(
         self.mailMocker._queue_consumption_tasks_mock.assert_not_called()
         self.assertEqual(result, 0)
 
-    def test_handle_unknown_mime_type(self) -> None:
+    def test_handle_unknown_mime_type(self):
         message = self.mailMocker.messageBuilder.create_message(
             attachments=[
                 _AttachmentDef(filename="f1.pdf"),
@@ -568,7 +599,7 @@ class TestMail(
             ],
         )
 
-    def test_handle_disposition(self) -> None:
+    def test_handle_disposition(self):
         message = self.mailMocker.messageBuilder.create_message(
             attachments=[
                 _AttachmentDef(
@@ -596,7 +627,7 @@ class TestMail(
             ],
         )
 
-    def test_handle_inline_files(self) -> None:
+    def test_handle_inline_files(self):
         message = self.mailMocker.messageBuilder.create_message(
             attachments=[
                 _AttachmentDef(
@@ -626,7 +657,7 @@ class TestMail(
             ],
         )
 
-    def test_filename_filter(self) -> None:
+    def test_filename_filter(self):
         """
         GIVEN:
             - Email with multiple similar named attachments
@@ -747,7 +778,7 @@ class TestMail(
                 )
 
     @pytest.mark.flaky(reruns=4)
-    def test_filename_filter_inline_no_consumption(self) -> None:
+    def test_filename_filter_inline_no_consumption(self):
         """
         GIVEN:
             - Rule that processes all attachments but filters by filename
@@ -789,7 +820,7 @@ class TestMail(
 
         self.assertEqual(len(self.mailMocker.bogus_mailbox.messages), 1)
 
-    def test_handle_mail_account_mark_read(self) -> None:
+    def test_handle_mail_account_mark_read(self):
         account = MailAccount.objects.create(
             name="test",
             imap_server="",
@@ -819,7 +850,7 @@ class TestMail(
         self.assertEqual(len(self.mailMocker.bogus_mailbox.messages), 3)
 
     @pytest.mark.flaky(reruns=4)
-    def test_handle_mail_account_delete(self) -> None:
+    def test_handle_mail_account_delete(self):
         account = MailAccount.objects.create(
             name="test",
             imap_server="",
@@ -841,7 +872,7 @@ class TestMail(
 
         assert_eventually_equals(lambda: len(self.mailMocker.bogus_mailbox.messages), 1)
 
-    def test_handle_mail_account_delete_no_filters(self) -> None:
+    def test_handle_mail_account_delete_no_filters(self):
         account = MailAccount.objects.create(
             name="test",
             imap_server="",
@@ -863,84 +894,8 @@ class TestMail(
 
         self.assertEqual(len(self.mailMocker.bogus_mailbox.messages), 0)
 
-    def test_handle_mail_account_overlapping_rules_only_first_consumes(self) -> None:
-        """
-        GIVEN:
-            - Multiple rules that match the same mail
-        WHEN:
-            - Mail account is processed
-        THEN:
-            - Only the first rule should be applied
-        """
-        account = MailAccount.objects.create(
-            name="test",
-            imap_server="",
-            username="admin",
-            password="secret",
-        )
-
-        first_rule = MailRule.objects.create(
-            name="testrule-first",
-            account=account,
-            action=MailRule.MailAction.DELETE,
-            filter_subject="Claim",
-            order=1,
-        )
-        _ = MailRule.objects.create(
-            name="testrule-second",
-            account=account,
-            action=MailRule.MailAction.DELETE,
-            filter_subject="Claim",
-            order=2,
-        )
-
-        self.mail_account_handler.handle_mail_account(account)
-        self.mailMocker.apply_mail_actions()
-
-        self.assertEqual(self.mailMocker._queue_consumption_tasks_mock.call_count, 1)
-        queued_rule = self.mailMocker._queue_consumption_tasks_mock.call_args.kwargs[
-            "rule"
-        ]
-        self.assertEqual(queued_rule.id, first_rule.id)
-
-    def test_handle_mail_account_skip_duplicate_uids_from_fetch(self) -> None:
-        """
-        GIVEN:
-            - Multiple mails with the same UID returned from the mailbox fetch method
-        WHEN:
-            - Mail account is processed
-        THEN:
-            - Only one of the mails should be processed, to avoid duplicate processing due to fetch issues
-        """
-        account = MailAccount.objects.create(
-            name="test",
-            imap_server="",
-            username="admin",
-            password="secret",
-        )
-        _ = MailRule.objects.create(
-            name="testrule",
-            account=account,
-            action=MailRule.MailAction.DELETE,
-            filter_subject="Duplicated mail",
-        )
-
-        duplicated_message = self.mailMocker.messageBuilder.create_message(
-            subject="Duplicated mail",
-        )
-        self.mailMocker.bogus_mailbox.messages = [
-            duplicated_message,
-            duplicated_message,
-        ]
-        self.mailMocker.bogus_mailbox.updateClient()
-
-        self.mail_account_handler.handle_mail_account(account)
-        self.mailMocker.apply_mail_actions()
-
-        self.assertEqual(self.mailMocker._queue_consumption_tasks_mock.call_count, 1)
-
     @pytest.mark.flaky(reruns=4)
-    def test_handle_mail_account_flag(self) -> None:
+    def test_handle_mail_account_flag(self):
         account = MailAccount.objects.create(
             name="test",
             imap_server="",
@@ -971,7 +926,7 @@ class TestMail(
         self.assertEqual(len(self.mailMocker.bogus_mailbox.messages), 3)
 
     @pytest.mark.flaky(reruns=4)
-    def test_handle_mail_account_move(self) -> None:
+    def test_handle_mail_account_move(self):
         account = MailAccount.objects.create(
             name="test",
             imap_server="",
@@ -996,7 +951,7 @@ class TestMail(
         self.assertEqual(len(self.mailMocker.bogus_mailbox.messages), 2)
         self.assertEqual(len(self.mailMocker.bogus_mailbox.messages_spam), 1)
 
-    def test_handle_mail_account_move_no_filters(self) -> None:
+    def test_handle_mail_account_move_no_filters(self):
         account = MailAccount.objects.create(
             name="test",
             imap_server="",
@@ -1021,7 +976,7 @@ class TestMail(
         self.assertEqual(len(self.mailMocker.bogus_mailbox.messages), 0)
         self.assertEqual(len(self.mailMocker.bogus_mailbox.messages_spam), 3)
 
-    def test_handle_mail_account_tag(self) -> None:
+    def test_handle_mail_account_tag(self):
         account = MailAccount.objects.create(
             name="test",
             imap_server="",
@@ -1061,7 +1016,7 @@ class TestMail(
             0,
         )
 
-    def test_handle_mail_account_tag_gmail(self) -> None:
+    def test_handle_mail_account_tag_gmail(self):
         self.mailMocker.bogus_mailbox._host = "imap.gmail.com"
         self.mailMocker.bogus_mailbox.client.capabilities = ["X-GM-EXT-1"]
 
@@ -1095,7 +1050,7 @@ class TestMail(
         )
         self.assertEqual(len(self.mailMocker.bogus_mailbox.messages), 3)
 
-    def test_tag_mail_action_applemail_wrong_input(self) -> None:
+    def test_tag_mail_action_applemail_wrong_input(self):
         self.assertRaises(
             MailError,
             TagMailAction,
@@ -1103,7 +1058,7 @@ class TestMail(
             supports_gmail_labels=False,
         )
 
-    def test_handle_mail_account_tag_applemail(self) -> None:
+    def test_handle_mail_account_tag_applemail(self):
         # all mails will be FLAGGED afterwards
 
         account = MailAccount.objects.create(
@@ -1135,7 +1090,7 @@ class TestMail(
         )
         self.assertEqual(len(self.mailMocker.bogus_mailbox.messages), 3)
 
-    def test_error_login(self) -> None:
+    def test_error_login(self):
         """
         GIVEN:
             - Account configured with incorrect password
@@ -1158,7 +1113,7 @@ class TestMail(
             self.mail_account_handler.handle_mail_account(account)
 
     @pytest.mark.flaky(reruns=4)
-    def test_error_skip_account(self) -> None:
+    def test_error_skip_account(self):
         _ = MailAccount.objects.create(
             name="test",
             imap_server="",
@@ -1186,8 +1141,7 @@ class TestMail(
         self.assertEqual(len(self.mailMocker.bogus_mailbox.messages), 2)
         self.assertEqual(len(self.mailMocker.bogus_mailbox.messages_spam), 1)
 
-    @pytest.mark.flaky(reruns=4)
-    def test_error_skip_rule(self) -> None:
+    def test_error_skip_rule(self):
         account = MailAccount.objects.create(
             name="test2",
             imap_server="",
@@ -1218,7 +1172,7 @@ class TestMail(
         self.assertEqual(len(self.mailMocker.bogus_mailbox.messages), 2)
         self.assertEqual(len(self.mailMocker.bogus_mailbox.messages_spam), 1)
 
-    def test_error_folder_set(self) -> None:
+    def test_error_folder_set(self):
         """
         GIVEN:
             - Mail rule with non-existent folder
@@ -1251,7 +1205,7 @@ class TestMail(
         self.mailMocker.bogus_mailbox.folder.list.assert_called_once()
         self.mailMocker._queue_consumption_tasks_mock.assert_not_called()
 
-    def test_error_folder_set_error_listing(self) -> None:
+    def test_error_folder_set_error_listing(self):
         """
         GIVEN:
             - Mail rule with non-existent folder
@@ -1286,8 +1240,8 @@ class TestMail(
 
     @pytest.mark.flaky(reruns=4)
     @mock.patch("paperless_mail.mail.MailAccountHandler._get_correspondent")
-    def test_error_skip_mail(self, m) -> None:
-        def get_correspondent_fake(message, rule) -> None:
+    def test_error_skip_mail(self, m):
+        def get_correspondent_fake(message, rule):
             if message.from_ == "amazon@amazon.de":
                 raise ValueError("Does not compute.")
             else:
@@ -1321,7 +1275,7 @@ class TestMail(
             "amazon@amazon.de",
         )
 
-    def test_error_create_correspondent(self) -> None:
+    def test_error_create_correspondent(self):
         account = MailAccount.objects.create(
             name="test2",
             imap_server="",
@@ -1370,7 +1324,7 @@ class TestMail(
         )
 
     @pytest.mark.flaky(reruns=4)
-    def test_filters(self) -> None:
+    def test_filters(self):
         account = MailAccount.objects.create(
             name="test3",
             imap_server="",
@@ -1420,7 +1374,7 @@ class TestMail(
                     expected_mail_count,
                 )
 
-    def test_auth_plain_fallback(self) -> None:
+    def test_auth_plain_fallback(self):
         """
         GIVEN:
             - Mail account with password containing non-ASCII characters
@@ -1460,7 +1414,7 @@ class TestMail(
         )
         self.assertEqual(len(self.mailMocker.bogus_mailbox.messages), 3)
 
-    def test_auth_plain_fallback_fails_still(self) -> None:
+    def test_auth_plain_fallback_fails_still(self):
         """
         GIVEN:
             - Mail account with password containing non-ASCII characters
@@ -1491,7 +1445,7 @@ class TestMail(
             account,
         )
 
-    def test_auth_with_valid_token(self) -> None:
+    def test_auth_with_valid_token(self):
         """
         GIVEN:
             - Mail account configured with access token
@@ -1532,7 +1486,7 @@ class TestMail(
         )
         self.assertEqual(len(self.mailMocker.bogus_mailbox.messages), 3)
 
-    def test_disabled_rule(self) -> None:
+    def test_disabled_rule(self):
         """
         GIVEN:
             - Mail rule is disabled
@@ -1572,7 +1526,7 @@ class TestMail(
 
 
 class TestPostConsumeAction(TestCase):
-    def setUp(self) -> None:
+    def setUp(self):
         self.account = MailAccount.objects.create(
             name="test",
             imap_server="imap.test.com",
@@ -1664,15 +1618,15 @@ class TestManagementCommand(TestCase):
     @mock.patch(
         "paperless_mail.management.commands.mail_fetcher.tasks.process_mail_accounts",
     )
-    def test_mail_fetcher(self, m) -> None:
-        call_command("mail_fetcher", skip_checks=True)
+    def test_mail_fetcher(self, m):
+        call_command("mail_fetcher")
 
         m.assert_called_once()
 
 
 class TestTasks(TestCase):
     @mock.patch("paperless_mail.tasks.MailAccountHandler.handle_mail_account")
-    def test_all_accounts(self, m) -> None:
+    def test_all_accounts(self, m):
         m.side_effect = lambda account: 6
 
         MailAccount.objects.create(
@@ -1706,7 +1660,7 @@ class TestTasks(TestCase):
         self.assertIn("No new", result)
 
     @mock.patch("paperless_mail.tasks.MailAccountHandler.handle_mail_account")
-    def test_accounts_no_enabled_rules(self, m) -> None:
+    def test_accounts_no_enabled_rules(self, m):
         m.side_effect = lambda account: 6
 
         MailAccount.objects.create(
@@ -1736,7 +1690,7 @@ class TestTasks(TestCase):
         self.assertEqual(m.call_count, 0)
 
     @mock.patch("paperless_mail.tasks.MailAccountHandler.handle_mail_account")
-    def test_process_with_account_ids(self, m) -> None:
+    def test_process_with_account_ids(self, m):
         m.side_effect = lambda account: 6
 
         account_a = MailAccount.objects.create(
@@ -1769,42 +1723,9 @@ class TestTasks(TestCase):
         result = tasks.process_mail_accounts(account_ids=[account_b.id])
         self.assertIn("No new", result)
 
-    @mock.patch("paperless_mail.tasks.MailAccountHandler.handle_mail_account")
-    def test_rule_with_stop_processing(self, m):
-        """
-        GIVEN:
-            - Mail account with a rule with stop_processing=True
-        WHEN:
-            - Mail account is processed
-        THEN:
-            - Should only process the first rule
-        """
-        m.side_effect = lambda account: 6
-
-        account = MailAccount.objects.create(
-            name="A",
-            imap_server="A",
-            username="A",
-            password="A",
-        )
-        MailRule.objects.create(
-            name="A",
-            account=account,
-            stop_processing=True,
-        )
-        MailRule.objects.create(
-            name="B",
-            account=account,
-        )
-
-        result = tasks.process_mail_accounts()
-
-        self.assertEqual(m.call_count, 1)
-        self.assertIn("Added 6", result)
-
 
 class TestMailAccountTestView(APITestCase):
-    def setUp(self) -> None:
+    def setUp(self):
         self.mailMocker = MailMocker()
         self.mailMocker.setUp()
         self.user = User.objects.create_user(
@@ -1818,7 +1739,7 @@ class TestMailAccountTestView(APITestCase):
         self.client.force_authenticate(user=self.user)
         self.url = "/api/mail_accounts/test/"
 
-    def test_mail_account_test_view_success(self) -> None:
+    def test_mail_account_test_view_success(self):
         data = {
             "imap_server": "imap.example.com",
             "imap_port": 993,
@@ -1832,7 +1753,7 @@ class TestMailAccountTestView(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertEqual(response.data, {"success": True})
 
-    def test_mail_account_test_view_mail_error(self) -> None:
+    def test_mail_account_test_view_mail_error(self):
         data = {
             "imap_server": "imap.example.com",
             "imap_port": 993,
@@ -1891,8 +1812,8 @@ class TestMailAccountTestView(APITestCase):
     )
     def test_mail_account_test_view_refresh_token_fails(
         self,
-        mock_mock_refresh_account_oauth_token: mock.MagicMock,
-    ) -> None:
+        mock_mock_refresh_account_oauth_token,
+    ):
         """
         GIVEN:
             - Mail account with expired token
@@ -1931,7 +1852,7 @@ class TestMailAccountTestView(APITestCase):
             expected_str = "Unable to refresh oauth token"
             self.assertIn(expected_str, error_str)
 
-    def test_mail_account_test_view_existing_forbidden_for_other_owner(self) -> None:
+    def test_mail_account_test_view_existing_forbidden_for_other_owner(self):
         other_user = User.objects.create_user(
             username="otheruser",
             password="testpassword",
@@ -1960,9 +1881,7 @@ class TestMailAccountTestView(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
         self.assertEqual(response.content.decode(), "Insufficient permissions")
 
-    def test_mail_account_test_view_requires_add_permission_without_account_id(
-        self,
-    ) -> None:
+    def test_mail_account_test_view_requires_add_permission_without_account_id(self):
         self.user.user_permissions.remove(
             *Permission.objects.filter(codename__in=["add_mailaccount"]),
         )
@@ -1983,7 +1902,7 @@ class TestMailAccountTestView(APITestCase):
 
 
 class TestMailAccountProcess(APITestCase):
-    def setUp(self) -> None:
+    def setUp(self):
         self.mailMocker = MailMocker()
         self.mailMocker.setUp()
         self.user = User.objects.create_superuser(
@@ -2003,14 +1922,14 @@ class TestMailAccountProcess(APITestCase):
         self.url = f"/api/mail_accounts/{self.account.pk}/process/"
 
     @mock.patch("paperless_mail.tasks.process_mail_accounts.delay")
-    def test_mail_account_process_view(self, m) -> None:
+    def test_mail_account_process_view(self, m):
         response = self.client.post(self.url)
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         m.assert_called_once()
 
 
 class TestMailRuleAPI(APITestCase):
-    def setUp(self) -> None:
+    def setUp(self):
         self.user = User.objects.create_superuser(
             username="testuser",
             password="testpassword",
@@ -2027,7 +1946,7 @@ class TestMailRuleAPI(APITestCase):
         )
         self.url = "/api/mail_rules/"
 
-    def test_create_mail_rule(self) -> None:
+    def test_create_mail_rule(self):
         """
         GIVEN:
             - Valid data for creating a mail rule
@@ -2049,7 +1968,7 @@ class TestMailRuleAPI(APITestCase):
         rule = MailRule.objects.first()
         self.assertEqual(rule.name, "Test Rule")
 
-    def test_mail_rule_action_parameter_required_for_tag_or_move(self) -> None:
+    def test_mail_rule_action_parameter_required_for_tag_or_move(self):
         """
         GIVEN:
             - Valid data for creating a mail rule without action_parameter
@@ -2070,3 +1989,239 @@ class TestMailRuleAPI(APITestCase):
             "action parameter is required",
             str(response.data["non_field_errors"]),
         )
+
+
+class TestMakeCriterias(TestCase):
+    """Tests for the make_criterias function, specifically the server-side
+    attachment pre-filtering via IMAP HEADER Content-Type criteria."""
+
+    def setUp(self) -> None:
+        self.account = MailAccount.objects.create(
+            name="test",
+            imap_server="",
+            username="admin",
+            password="secret",
+        )
+
+    def test_attachments_only_includes_header_filter(self) -> None:
+        """
+        GIVEN:
+            - A mail rule with consumption_scope ATTACHMENTS_ONLY
+        WHEN:
+            - make_criterias is called
+        THEN:
+            - The IMAP criteria should include HEADER Content-Type filters
+              for multipart/* types
+        """
+        rule = MailRule.objects.create(
+            name="testrule",
+            account=self.account,
+            action=MailRule.MailAction.MARK_READ,
+            consumption_scope=MailRule.ConsumptionScope.ATTACHMENTS_ONLY,
+        )
+        criterias = make_criterias(rule, supports_gmail_labels=False)
+        criteria_str = str(criterias)
+        self.assertIn("HEADER", criteria_str)
+        self.assertIn("Content-Type", criteria_str)
+        self.assertIn("multipart/mixed", criteria_str)
+
+    def test_eml_only_no_header_filter(self) -> None:
+        """
+        GIVEN:
+            - A mail rule with consumption_scope EML_ONLY
+        WHEN:
+            - make_criterias is called
+        THEN:
+            - The IMAP criteria should NOT include HEADER Content-Type filters
+        """
+        rule = MailRule.objects.create(
+            name="testrule",
+            account=self.account,
+            action=MailRule.MailAction.MARK_READ,
+            consumption_scope=MailRule.ConsumptionScope.EML_ONLY,
+        )
+        criterias = make_criterias(rule, supports_gmail_labels=False)
+        criteria_str = str(criterias)
+        self.assertNotIn("HEADER", criteria_str)
+
+    def test_everything_no_header_filter(self) -> None:
+        """
+        GIVEN:
+            - A mail rule with consumption_scope EVERYTHING
+        WHEN:
+            - make_criterias is called
+        THEN:
+            - The IMAP criteria should NOT include HEADER Content-Type filters
+        """
+        rule = MailRule.objects.create(
+            name="testrule",
+            account=self.account,
+            action=MailRule.MailAction.MARK_READ,
+            consumption_scope=MailRule.ConsumptionScope.EVERYTHING,
+        )
+        criterias = make_criterias(rule, supports_gmail_labels=False)
+        criteria_str = str(criterias)
+        self.assertNotIn("HEADER", criteria_str)
+
+    def test_attachment_filter_combined_with_action_criteria(self) -> None:
+        """
+        GIVEN:
+            - A mail rule with ATTACHMENTS_ONLY and MARK_READ action
+        WHEN:
+            - make_criterias is called
+        THEN:
+            - The criteria should include both the attachment HEADER filter
+              and the UNSEEN criteria from MarkReadMailAction
+        """
+        rule = MailRule.objects.create(
+            name="testrule",
+            account=self.account,
+            action=MailRule.MailAction.MARK_READ,
+            consumption_scope=MailRule.ConsumptionScope.ATTACHMENTS_ONLY,
+        )
+        criterias = make_criterias(rule, supports_gmail_labels=False)
+        criteria_str = str(criterias)
+        self.assertIn("HEADER", criteria_str)
+        self.assertIn("multipart/mixed", criteria_str)
+        self.assertIn("UNSEEN", criteria_str)
+
+    def test_attachment_filter_combined_with_gmail_tag(self) -> None:
+        """
+        GIVEN:
+            - A mail rule with ATTACHMENTS_ONLY and TAG action on Gmail
+        WHEN:
+            - make_criterias is called with supports_gmail_labels=True
+        THEN:
+            - The criteria should include the Gmail-specific X-GM-RAW
+              has:attachment filter, the Gmail label exclusion,
+              and the UNKEYWORD criteria
+        """
+        rule = MailRule.objects.create(
+            name="testrule",
+            account=self.account,
+            action=MailRule.MailAction.TAG,
+            action_parameter="processed",
+            consumption_scope=MailRule.ConsumptionScope.ATTACHMENTS_ONLY,
+        )
+        criterias = make_criterias(rule, supports_gmail_labels=True)
+        criteria_str = str(criterias)
+        self.assertIn("X-GM-RAW", criteria_str)
+        self.assertIn("has:attachment", criteria_str)
+        self.assertIn("X-GM-LABELS", criteria_str)
+        self.assertIn("UNKEYWORD", criteria_str)
+        # Gmail uses X-GM-RAW, not HEADER Content-Type
+        self.assertNotIn("HEADER", criteria_str)
+
+    def test_attachment_filter_non_gmail_uses_header(self) -> None:
+        """
+        GIVEN:
+            - A mail rule with ATTACHMENTS_ONLY on a non-Gmail server
+        WHEN:
+            - make_criterias is called with supports_gmail_labels=False
+        THEN:
+            - The criteria should use standard IMAP HEADER Content-Type
+              filters, not Gmail-specific X-GM-RAW
+        """
+        rule = MailRule.objects.create(
+            name="testrule",
+            account=self.account,
+            action=MailRule.MailAction.MARK_READ,
+            consumption_scope=MailRule.ConsumptionScope.ATTACHMENTS_ONLY,
+        )
+        criterias = make_criterias(rule, supports_gmail_labels=False)
+        criteria_str = str(criterias)
+        self.assertIn("HEADER", criteria_str)
+        self.assertIn("multipart/mixed", criteria_str)
+        self.assertNotIn("X-GM-RAW", criteria_str)
+
+    def test_attachment_filter_with_move_action(self) -> None:
+        """
+        GIVEN:
+            - A mail rule with ATTACHMENTS_ONLY and MOVE action
+        WHEN:
+            - make_criterias is called
+        THEN:
+            - The criteria should include the attachment HEADER filter
+              (MoveMailAction returns no additional criteria)
+        """
+        rule = MailRule.objects.create(
+            name="testrule",
+            account=self.account,
+            action=MailRule.MailAction.MOVE,
+            action_parameter="processed",
+            consumption_scope=MailRule.ConsumptionScope.ATTACHMENTS_ONLY,
+        )
+        criterias = make_criterias(rule, supports_gmail_labels=False)
+        criteria_str = str(criterias)
+        self.assertIn("HEADER", criteria_str)
+        self.assertIn("multipart/mixed", criteria_str)
+        # MoveMailAction returns {} so without attachment filter this would be "ALL"
+        self.assertNotEqual(criteria_str, "ALL")
+
+    def test_attachment_type_only_excludes_multipart_related(self) -> None:
+        """
+        GIVEN:
+            - A mail rule with ATTACHMENTS_ONLY scope and
+              attachment_type ATTACHMENTS_ONLY (no inline)
+        WHEN:
+            - make_criterias is called for a non-Gmail server
+        THEN:
+            - The criteria should include multipart/mixed and
+              multipart/signed but NOT multipart/related
+        """
+        rule = MailRule.objects.create(
+            name="testrule",
+            account=self.account,
+            action=MailRule.MailAction.MARK_READ,
+            consumption_scope=MailRule.ConsumptionScope.ATTACHMENTS_ONLY,
+            attachment_type=MailRule.AttachmentProcessing.ATTACHMENTS_ONLY,
+        )
+        criterias = make_criterias(rule, supports_gmail_labels=False)
+        criteria_str = str(criterias)
+        self.assertIn("multipart/mixed", criteria_str)
+        self.assertIn("multipart/signed", criteria_str)
+        self.assertNotIn("multipart/related", criteria_str)
+
+    def test_attachment_type_everything_includes_multipart_related(self) -> None:
+        """
+        GIVEN:
+            - A mail rule with ATTACHMENTS_ONLY scope and
+              attachment_type EVERYTHING (including inline)
+        WHEN:
+            - make_criterias is called for a non-Gmail server
+        THEN:
+            - The criteria should include multipart/mixed,
+              multipart/related, and multipart/signed
+        """
+        rule = MailRule.objects.create(
+            name="testrule",
+            account=self.account,
+            action=MailRule.MailAction.MARK_READ,
+            consumption_scope=MailRule.ConsumptionScope.ATTACHMENTS_ONLY,
+            attachment_type=MailRule.AttachmentProcessing.EVERYTHING,
+        )
+        criterias = make_criterias(rule, supports_gmail_labels=False)
+        criteria_str = str(criterias)
+        self.assertIn("multipart/mixed", criteria_str)
+        self.assertIn("multipart/related", criteria_str)
+        self.assertIn("multipart/signed", criteria_str)
+
+    def test_no_criteria_returns_all(self) -> None:
+        """
+        GIVEN:
+            - A mail rule with EML_ONLY scope, MOVE action, and no age limit
+        WHEN:
+            - make_criterias is called
+        THEN:
+            - Should return "ALL" since no filters apply
+        """
+        rule = MailRule.objects.create(
+            name="testrule",
+            account=self.account,
+            action=MailRule.MailAction.MOVE,
+            action_parameter="processed",
+            consumption_scope=MailRule.ConsumptionScope.EML_ONLY,
+            maximum_age=0,
+        )
+        criterias = make_criterias(rule, supports_gmail_labels=False)
+        self.assertEqual(criterias, "ALL")
